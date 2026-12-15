@@ -1,6 +1,6 @@
 """
 Lightweight live options swing-trading scanner engine with:
-- yfinance Daily (1y fetched -> 6mo displayed) & 1H (1mo) OHLCV + 14-period Wilder's RSI
+- Parallel yfinance Daily (1y fetched -> 6mo displayed) & 1H (1mo) OHLCV + 14-period Wilder's RSI
 - 5-day FINRA Consolidated NMS short volume with local /cache
 - 30-60 DTE option chain inspection (0.45-0.55 delta / ATM) & safety gates
 - Dynamic 0-100 BUY confluence scoring with signal source/drivers
@@ -12,6 +12,7 @@ Lightweight live options swing-trading scanner engine with:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 import json
 import math
@@ -19,7 +20,7 @@ import os
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
@@ -120,7 +121,6 @@ class ScanResult:
 # ---------------------------------------------------------------------------
 
 def load_weights(weights_path: Path = WEIGHTS_FILE) -> dict[str, Any]:
-    """Load current pillar weights and tuning metadata from weights.json."""
     default_state = {
         "weights": dict(DEFAULT_WEIGHTS),
         "auto_tune": False,
@@ -154,11 +154,9 @@ def save_weights(
     win_rate: float | None = None,
     weights_path: Path = WEIGHTS_FILE,
 ) -> dict[str, Any]:
-    """Persist normalized pillar weights (summing to 100) and append to tuning history."""
     state = load_weights(weights_path)
     total = sum(float(weights[k]) for k in ("rsi", "shadow", "options_trend"))
     norm = {k: round(float(weights[k]) * 100.0 / total, 1) for k in ("rsi", "shadow", "options_trend")}
-    # Fix rounding drift so sum is exactly 100.0
     drift = round(100.0 - sum(norm.values()), 1)
     norm["rsi"] = round(norm["rsi"] + drift, 1)
 
@@ -187,7 +185,6 @@ def save_weights(
 # ---------------------------------------------------------------------------
 
 def compute_wilders_rsi(close: pd.Series, period: int = 14) -> pd.Series:
-    """Compute 14-period Wilder's RSI using ewm(alpha=1/14, adjust=False)."""
     close = pd.to_numeric(close, errors="coerce")
     delta = close.diff()
     gain = delta.clip(lower=0.0)
@@ -204,7 +201,6 @@ def compute_wilders_rsi(close: pd.Series, period: int = 14) -> pd.Series:
 
 
 def compute_hv30(close: pd.Series) -> float | None:
-    """30-trading-day annualized historical volatility from log returns."""
     close = pd.to_numeric(close, errors="coerce").dropna()
     if len(close) < 20:
         return None
@@ -220,7 +216,6 @@ def _norm_cdf(x: float) -> float:
 
 
 def bs_call_delta(spot: float, strike: float, t_years: float, iv: float, r: float = RISK_FREE_RATE) -> float | None:
-    """Black-Scholes call delta without external scipy dependency."""
     if spot <= 0 or strike <= 0 or t_years <= 0 or iv is None or iv <= 0 or math.isnan(iv):
         return None
     d1 = (math.log(spot / strike) + (r + 0.5 * iv * iv) * t_years) / (iv * math.sqrt(t_years))
@@ -232,7 +227,6 @@ def bs_call_delta(spot: float, strike: float, t_years: float, iv: float, r: floa
 # ---------------------------------------------------------------------------
 
 def _parse_finra_file(path: Path) -> pd.DataFrame:
-    """Parse a FINRA CNMSshvol pipe-delimited file, dropping the trailer row."""
     df = pd.read_csv(
         path,
         sep="|",
@@ -265,11 +259,6 @@ def fetch_finra_short_data(
     target_days: int = 5,
     max_lookback_days: int = 12,
 ) -> dict[str, dict[str, Any]]:
-    """
-    Fetch the latest `target_days` valid trading days of FINRA CNMS short volume.
-    Walks backward up to `max_lookback_days` calendar days to skip weekends/holidays.
-    Caches each downloaded daily file in `cache_dir` so it is fetched at most once.
-    """
     cache_dir.mkdir(parents=True, exist_ok=True)
     symbol_set = {s.strip().upper() for s in symbols if s.strip()}
 
@@ -278,8 +267,9 @@ def fetch_finra_short_data(
     session = requests.Session()
     session.headers.update({"User-Agent": "SwingOptionsScanner/1.0"})
 
+    consecutive_net_errors = 0
     for offset in range(max_lookback_days + 1):
-        if len(frames) >= target_days:
+        if len(frames) >= target_days or consecutive_net_errors >= 2:
             break
         check_date = today - timedelta(days=offset)
         if check_date.weekday() >= 5:
@@ -291,11 +281,13 @@ def fetch_finra_short_data(
         if not cache_file.exists() or cache_file.stat().st_size == 0:
             url = FINRA_URL_TEMPLATE.format(yyyymmdd=yyyymmdd)
             try:
-                resp = session.get(url, timeout=12)
+                resp = session.get(url, timeout=4)
+                consecutive_net_errors = 0
                 if resp.status_code != 200 or "Symbol|ShortVolume" not in resp.text[:200]:
                     continue
                 cache_file.write_text(resp.text, encoding="utf-8")
             except requests.RequestException:
+                consecutive_net_errors += 1
                 continue
 
         try:
@@ -369,19 +361,6 @@ def _get_next_earnings_date(tk: yf.Ticker) -> date | None:
                 return pd.to_datetime(val).date()
     except Exception:
         pass
-
-    try:
-        ed_df = tk.get_earnings_dates(limit=4)
-        if ed_df is not None and not ed_df.empty:
-            future = [
-                pd.to_datetime(idx).date()
-                for idx in ed_df.index
-                if pd.to_datetime(idx).date() >= today
-            ]
-            if future:
-                return min(future)
-    except Exception:
-        pass
     return None
 
 
@@ -390,7 +369,6 @@ def inspect_option_chain(
     spot_price: float,
     hv_30: float | None,
 ) -> OptionSuggestion:
-    """Inspect 30-60 DTE option chains, pick nearest 0.45-0.55 delta call, and run safety gates."""
     suggestion = OptionSuggestion(hv_30=hv_30)
     today = date.today()
 
@@ -517,7 +495,6 @@ def score_rsi_reversal(
     hourly_rsi_prev: float,
     vol_ratio_20: float,
 ) -> tuple[float, list[str]]:
-    """Base Technical RSI Reversal (0-40 scale) + human-readable drivers."""
     score = 0.0
     reasons: list[str] = []
 
@@ -556,7 +533,6 @@ def score_shadow_accumulation(
     shadow_5d_avg: float | None,
     shadow_5d_trend: float | None,
 ) -> tuple[float, list[str]]:
-    """Base Shadow Market Accumulation (0-40 scale) + human-readable drivers."""
     if shadow_5d_avg is None:
         return 0.0, []
 
@@ -582,7 +558,6 @@ def score_options_and_trend(
     sma_200: float | None,
     call_put_vol_ratio: float | None,
 ) -> tuple[float, list[str]]:
-    """Base Options Flow & Trend (0-20 scale) + human-readable drivers."""
     score = 0.0
     reasons: list[str] = []
 
@@ -612,15 +587,124 @@ def score_options_and_trend(
 
 
 # ---------------------------------------------------------------------------
-# Main Watchlist Scanner
+# Fast Parallel Watchlist Scanner
 # ---------------------------------------------------------------------------
+
+def _scan_single_ticker(
+    sym: str,
+    finra_info: dict[str, Any],
+    active_weights: dict[str, float],
+    option_precheck_min: float,
+) -> ScanResult:
+    try:
+        tk = yf.Ticker(sym)
+        daily_full = _normalize_ohlcv(tk.history(period="1y", interval="1d", auto_adjust=False, timeout=8))
+        hourly_df = _normalize_ohlcv(tk.history(period="1mo", interval="60m", auto_adjust=False, timeout=8))
+
+        if daily_full.empty or len(daily_full) < 25:
+            raise ValueError("Insufficient daily OHLCV history")
+
+        daily_full["RSI_14"] = compute_wilders_rsi(daily_full["Close"], 14)
+        daily_full["SMA_50"] = daily_full["Close"].rolling(50).mean()
+        daily_full["SMA_200"] = daily_full["Close"].rolling(200).mean()
+        daily_full["Vol_MA20"] = daily_full["Volume"].rolling(20).mean()
+
+        daily_6m = daily_full.tail(126).copy()
+        latest_daily = daily_6m.iloc[-1]
+        price = float(latest_daily["Close"])
+        daily_rsi = float(latest_daily["RSI_14"]) if pd.notna(latest_daily["RSI_14"]) else 50.0
+        vol_ma20 = float(latest_daily["Vol_MA20"]) if pd.notna(latest_daily["Vol_MA20"]) else 0.0
+        vol_ratio_20 = float(latest_daily["Volume"]) / vol_ma20 if vol_ma20 > 0 else 1.0
+        sma_50 = float(latest_daily["SMA_50"]) if pd.notna(latest_daily["SMA_50"]) else None
+        sma_200 = float(latest_daily["SMA_200"]) if pd.notna(latest_daily["SMA_200"]) else None
+        hv_30 = compute_hv30(daily_full["Close"])
+
+        if not hourly_df.empty and len(hourly_df) >= 16:
+            hourly_rsi_series = compute_wilders_rsi(hourly_df["Close"], 14).dropna()
+            hourly_rsi = float(hourly_rsi_series.iloc[-1]) if len(hourly_rsi_series) >= 1 else 50.0
+            hourly_rsi_prev = float(hourly_rsi_series.iloc[-2]) if len(hourly_rsi_series) >= 2 else hourly_rsi
+        else:
+            hourly_rsi, hourly_rsi_prev = 50.0, 50.0
+
+        shadow_avg = finra_info.get("avg")
+        shadow_trend = finra_info.get("trend")
+        shadow_series = finra_info.get("series", [])
+
+        raw_rsi, rsi_reasons = score_rsi_reversal(daily_rsi, hourly_rsi, hourly_rsi_prev, vol_ratio_20)
+        raw_shadow, shadow_reasons = score_shadow_accumulation(shadow_avg, shadow_trend)
+
+        rsi_sc = round(raw_rsi * (active_weights["rsi"] / 40.0), 1)
+        shadow_sc = round(raw_shadow * (active_weights["shadow"] / 40.0), 1)
+
+        if (raw_rsi + raw_shadow) >= option_precheck_min:
+            option = inspect_option_chain(tk, price, hv_30)
+        else:
+            option = OptionSuggestion(hv_30=hv_30, safety_status="Skipped")
+
+        raw_opt, opt_reasons = score_options_and_trend(
+            price=price,
+            sma_50=sma_50,
+            sma_200=sma_200,
+            call_put_vol_ratio=option.call_put_vol_ratio,
+        )
+        opt_trend_sc = round(raw_opt * (active_weights["options_trend"] / 20.0), 1)
+        total_sc = round(min(100.0, rsi_sc + shadow_sc + opt_trend_sc), 1)
+
+        return ScanResult(
+            ticker=sym,
+            price=price,
+            daily_rsi=round(daily_rsi, 1),
+            hourly_rsi=round(hourly_rsi, 1),
+            hourly_rsi_prev=round(hourly_rsi_prev, 1),
+            vol_ratio_20=round(vol_ratio_20, 2),
+            sma_50=sma_50,
+            sma_200=sma_200,
+            hv_30=hv_30,
+            shadow_5d_avg=shadow_avg,
+            shadow_5d_trend=shadow_trend,
+            shadow_daily_series=shadow_series,
+            rsi_score=rsi_sc,
+            shadow_score=shadow_sc,
+            options_trend_score=opt_trend_sc,
+            total_score=total_sc,
+            option=option,
+            daily_df=daily_6m,
+            source_reasons=rsi_reasons + shadow_reasons + opt_reasons,
+            weights_used=active_weights,
+        )
+    except Exception as exc:
+        return ScanResult(
+            ticker=sym,
+            price=0.0,
+            daily_rsi=0.0,
+            hourly_rsi=0.0,
+            hourly_rsi_prev=0.0,
+            vol_ratio_20=0.0,
+            sma_50=None,
+            sma_200=None,
+            hv_30=None,
+            shadow_5d_avg=None,
+            shadow_5d_trend=None,
+            shadow_daily_series=[],
+            rsi_score=0.0,
+            shadow_score=0.0,
+            options_trend_score=0.0,
+            total_score=0.0,
+            option=OptionSuggestion(safety_status="Error"),
+            daily_df=pd.DataFrame(),
+            source_reasons=[],
+            weights_used=active_weights,
+            error=str(exc),
+        )
+
 
 def scan_watchlist(
     tickers: list[str] | None = None,
     option_precheck_min: float = 25.0,
     weights: dict[str, float] | None = None,
+    progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> list[ScanResult]:
-    """Scan all tickers in the watchlist and return ranked ScanResult objects."""
+    """Scan all tickers in parallel and return ranked ScanResult objects."""
     symbols = list(dict.fromkeys(t.strip().upper() for t in (tickers or DEFAULT_WATCHLIST) if t.strip()))
     if not symbols:
         return []
@@ -628,114 +712,26 @@ def scan_watchlist(
     active_weights = dict(weights or load_weights()["weights"])
     finra_map = fetch_finra_short_data(symbols)
     results: list[ScanResult] = []
+    total = len(symbols)
 
-    for sym in symbols:
-        try:
-            tk = yf.Ticker(sym)
-            daily_full = _normalize_ohlcv(tk.history(period="1y", interval="1d", auto_adjust=False))
-            hourly_df = _normalize_ohlcv(tk.history(period="1mo", interval="60m", auto_adjust=False))
-
-            if daily_full.empty or len(daily_full) < 25:
-                raise ValueError("Insufficient daily OHLCV history")
-
-            daily_full["RSI_14"] = compute_wilders_rsi(daily_full["Close"], 14)
-            daily_full["SMA_50"] = daily_full["Close"].rolling(50).mean()
-            daily_full["SMA_200"] = daily_full["Close"].rolling(200).mean()
-            daily_full["Vol_MA20"] = daily_full["Volume"].rolling(20).mean()
-
-            daily_6m = daily_full.tail(126).copy()
-            latest_daily = daily_6m.iloc[-1]
-            price = float(latest_daily["Close"])
-            daily_rsi = float(latest_daily["RSI_14"]) if pd.notna(latest_daily["RSI_14"]) else 50.0
-            vol_ma20 = float(latest_daily["Vol_MA20"]) if pd.notna(latest_daily["Vol_MA20"]) else 0.0
-            vol_ratio_20 = float(latest_daily["Volume"]) / vol_ma20 if vol_ma20 > 0 else 1.0
-            sma_50 = float(latest_daily["SMA_50"]) if pd.notna(latest_daily["SMA_50"]) else None
-            sma_200 = float(latest_daily["SMA_200"]) if pd.notna(latest_daily["SMA_200"]) else None
-            hv_30 = compute_hv30(daily_full["Close"])
-
-            if not hourly_df.empty and len(hourly_df) >= 16:
-                hourly_rsi_series = compute_wilders_rsi(hourly_df["Close"], 14).dropna()
-                hourly_rsi = float(hourly_rsi_series.iloc[-1]) if len(hourly_rsi_series) >= 1 else 50.0
-                hourly_rsi_prev = float(hourly_rsi_series.iloc[-2]) if len(hourly_rsi_series) >= 2 else hourly_rsi
-            else:
-                hourly_rsi, hourly_rsi_prev = 50.0, 50.0
-
-            finra_info = finra_map.get(sym, {"avg": None, "trend": None, "series": []})
-            shadow_avg = finra_info["avg"]
-            shadow_trend = finra_info["trend"]
-            shadow_series = finra_info["series"]
-
-            raw_rsi, rsi_reasons = score_rsi_reversal(daily_rsi, hourly_rsi, hourly_rsi_prev, vol_ratio_20)
-            raw_shadow, shadow_reasons = score_shadow_accumulation(shadow_avg, shadow_trend)
-
-            # Scale by active weights
-            rsi_sc = round(raw_rsi * (active_weights["rsi"] / 40.0), 1)
-            shadow_sc = round(raw_shadow * (active_weights["shadow"] / 40.0), 1)
-
-            if (raw_rsi + raw_shadow) >= option_precheck_min:
-                option = inspect_option_chain(tk, price, hv_30)
-            else:
-                option = OptionSuggestion(hv_30=hv_30, safety_status="Skipped")
-
-            raw_opt, opt_reasons = score_options_and_trend(
-                price=price,
-                sma_50=sma_50,
-                sma_200=sma_200,
-                call_put_vol_ratio=option.call_put_vol_ratio,
-            )
-            opt_trend_sc = round(raw_opt * (active_weights["options_trend"] / 20.0), 1)
-            total_sc = round(min(100.0, rsi_sc + shadow_sc + opt_trend_sc), 1)
-
-            results.append(
-                ScanResult(
-                    ticker=sym,
-                    price=price,
-                    daily_rsi=round(daily_rsi, 1),
-                    hourly_rsi=round(hourly_rsi, 1),
-                    hourly_rsi_prev=round(hourly_rsi_prev, 1),
-                    vol_ratio_20=round(vol_ratio_20, 2),
-                    sma_50=sma_50,
-                    sma_200=sma_200,
-                    hv_30=hv_30,
-                    shadow_5d_avg=shadow_avg,
-                    shadow_5d_trend=shadow_trend,
-                    shadow_daily_series=shadow_series,
-                    rsi_score=rsi_sc,
-                    shadow_score=shadow_sc,
-                    options_trend_score=opt_trend_sc,
-                    total_score=total_sc,
-                    option=option,
-                    daily_df=daily_6m,
-                    source_reasons=rsi_reasons + shadow_reasons + opt_reasons,
-                    weights_used=active_weights,
-                )
-            )
-        except Exception as exc:
-            results.append(
-                ScanResult(
-                    ticker=sym,
-                    price=0.0,
-                    daily_rsi=0.0,
-                    hourly_rsi=0.0,
-                    hourly_rsi_prev=0.0,
-                    vol_ratio_20=0.0,
-                    sma_50=None,
-                    sma_200=None,
-                    hv_30=None,
-                    shadow_5d_avg=None,
-                    shadow_5d_trend=None,
-                    shadow_daily_series=[],
-                    rsi_score=0.0,
-                    shadow_score=0.0,
-                    options_trend_score=0.0,
-                    total_score=0.0,
-                    option=OptionSuggestion(safety_status="Error"),
-                    daily_df=pd.DataFrame(),
-                    source_reasons=[],
-                    weights_used=active_weights,
-                    error=str(exc),
-                )
-            )
+    with ThreadPoolExecutor(max_workers=min(6, total)) as pool:
+        future_map = {
+            pool.submit(
+                _scan_single_ticker,
+                sym,
+                finra_map.get(sym, {"avg": None, "trend": None, "series": []}),
+                active_weights,
+                option_precheck_min,
+            ): sym
+            for sym in symbols
+        }
+        done = 0
+        for fut in as_completed(future_map):
+            sym = future_map[fut]
+            results.append(fut.result())
+            done += 1
+            if progress_cb:
+                progress_cb(done, total, sym)
 
     results.sort(key=lambda r: r.total_score, reverse=True)
     return results
@@ -764,7 +760,6 @@ def send_ntfy_alert(
     cooldown_path: Path = COOLDOWN_FILE,
     bypass_cooldown: bool = False,
 ) -> bool:
-    """Send a free native phone push notification via ntfy.sh with signal source/drivers."""
     clean_topic = topic.strip().removeprefix("https://ntfy.sh/").removeprefix("http://ntfy.sh/").strip("/")
     if not clean_topic:
         return False
@@ -806,7 +801,6 @@ def send_ntfy_alert(
 
 
 def send_test_ntfy(topic: str) -> bool:
-    """Send a quick test push notification to verify phone setup."""
     clean_topic = topic.strip().removeprefix("https://ntfy.sh/").removeprefix("http://ntfy.sh/").strip("/")
     if not clean_topic:
         return False
@@ -827,7 +821,6 @@ def send_discord_alert(
     result: ScanResult,
     cooldown_path: Path = COOLDOWN_FILE,
 ) -> bool:
-    """Send a Discord webhook embed with signal sources if not already alerted today."""
     if not webhook_url or not webhook_url.strip().startswith("http"):
         return False
 
@@ -905,7 +898,6 @@ def log_signals_to_csv(
     threshold: float,
     csv_path: Path = SIGNAL_LOG_FILE,
 ) -> int:
-    """Append triggered BUY signals (>= threshold) to signal_log.csv once per ticker per day."""
     today_str = date.today().isoformat()
     existing_keys: set[tuple[str, str]] = set()
 
@@ -970,14 +962,6 @@ def evaluate_scoreboard(
     stop_pct: float = -5.0,
     horizon_days: int = 15,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """
-    Evaluate every logged BUY signal against subsequent market prices.
-    Verdict rules (multi-day to multi-week swing):
-    - TRUE BUY: Hits +target_pct (default +5%) before -stop_pct within horizon_days,
-                OR closes >= +3% at horizon_days.
-    - FALSE BUY: Hits stop_pct (default -5%) first, OR finishes < +3% after horizon_days.
-    - OPEN: Still inside horizon_days without hitting target or stop.
-    """
     empty_stats = {
         "total": 0,
         "resolved": 0,
@@ -995,11 +979,10 @@ def evaluate_scoreboard(
     if df.empty or "ticker" not in df.columns or "date" not in df.columns:
         return pd.DataFrame(), empty_stats
 
-    # Fetch 6mo history once per unique ticker
     price_cache: dict[str, pd.DataFrame] = {}
     for sym in df["ticker"].dropna().unique():
         try:
-            hist = _normalize_ohlcv(yf.Ticker(str(sym)).history(period="6mo", interval="1d", auto_adjust=False))
+            hist = _normalize_ohlcv(yf.Ticker(str(sym)).history(period="6mo", interval="1d", auto_adjust=False, timeout=8))
             price_cache[str(sym)] = hist
         except Exception:
             price_cache[str(sym)] = pd.DataFrame()
@@ -1086,20 +1069,12 @@ def evaluate_scoreboard(
     return scored_df, stats
 
 
-# ---------------------------------------------------------------------------
-# Self-Improving Weight Optimizer
-# ---------------------------------------------------------------------------
-
 def compute_self_tuned_weights(
     scored_df: pd.DataFrame,
     current_weights: dict[str, float],
     min_resolved: int = 5,
     learning_rate: float = 0.20,
 ) -> dict[str, Any]:
-    """
-    Compare pillar strength on TRUE BUY vs FALSE BUY outcomes and nudge weights
-    toward pillars with positive predictive edge, bounded safely to [10, 60].
-    """
     if scored_df.empty:
         return {"ready": False, "reason": "No logged signals yet.", "recommended": dict(current_weights), "edges": {}}
 
@@ -1148,16 +1123,12 @@ def compute_self_tuned_weights(
     }
 
 
-# ---------------------------------------------------------------------------
-# CLI Entrypoint for Scheduled Background Scans (GitHub Actions)
-# ---------------------------------------------------------------------------
-
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run scheduled swing-options scan & alerts.")
     parser.add_argument("--threshold", type=float, default=float(os.getenv("BUY_THRESHOLD", "75")))
     parser.add_argument("--ntfy-topic", type=str, default=os.getenv("NTFY_TOPIC", ""))
     parser.add_argument("--discord-webhook", type=str, default=os.getenv("DISCORD_WEBHOOK", ""))
-    parser.add_argument("--auto-tune", action="store_true", help="Auto-apply self-tuned weights if ready")
+    parser.add_argument("--auto-tune", action="store_true")
     args = parser.parse_args()
 
     w_state = load_weights()
