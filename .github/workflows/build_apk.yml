@@ -21,12 +21,15 @@ jobs:
         with:
           gradle-version: '8.7'
 
+      - name: Accept Android SDK Licenses
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
       - name: Generate Android WebView App
         run: |
           mkdir -p android_app/app/src/main/java/com/swingscanner/app
           mkdir -p android_app/app/src/main/res/values
           mkdir -p android_app/app/src/main/res/drawable
-          mkdir -p android_app/app/src/main/res/mipmap-anydpi-v26
 
           cat << 'EOF' > android_app/settings.gradle
           pluginManagement {
@@ -65,11 +68,11 @@ jobs:
           }
           android {
               namespace 'com.swingscanner.app'
-              compileSdk 34
+              compileSdk 35
               defaultConfig {
                   applicationId "com.swingscanner.app"
-                  minSdk 24
-                  targetSdk 34
+                  minSdk 26
+                  targetSdk 35
                   versionCode 1
                   versionName "1.0"
               }
@@ -91,9 +94,9 @@ jobs:
               <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
               <application
                   android:allowBackup="true"
-                  android:icon="@mipmap/ic_launcher"
+                  android:icon="@drawable/ic_launcher_foreground"
                   android:label="Swing Scanner"
-                  android:roundIcon="@mipmap/ic_launcher"
+                  android:roundIcon="@drawable/ic_launcher_foreground"
                   android:supportsRtl="true"
                   android:theme="@style/Theme.SwingScanner">
                   <activity
@@ -131,14 +134,6 @@ jobs:
               <path android:strokeColor="#22C55E" android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M24,72 L44,52 L58,62 L84,32" />
               <path android:strokeColor="#22C55E" android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M68,32 L84,32 L84,48" />
           </vector>
-          EOF
-
-          cat << 'EOF' > android_app/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
-          <?xml version="1.0" encoding="utf-8"?>
-          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-              <background android:drawable="@drawable/ic_launcher_foreground" />
-              <foreground android:drawable="@drawable/ic_launcher_foreground" />
-          </adaptive-icon>
           EOF
 
           cat << 'EOF' > android_app/app/src/main/java/com/swingscanner/app/MainActivity.java
@@ -203,11 +198,11 @@ jobs:
 
       - name: Build Android APK
         working-directory: android_app
-        run: gradle assembleDebug
+        run: gradle assembleDebug --no-daemon --console=plain
 
       - name: Upload APK for Nord N30
         uses: actions/upload-artifact@v4
         with:
           name: SwingScanner-NordN30-APK
           path: android_app/app/build/outputs/apk/debug/app-debug.apk
-          
+        
