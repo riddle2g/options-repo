@@ -73,18 +73,17 @@ jobs:
                   applicationId "com.swingscanner.app"
                   minSdk 26
                   targetSdk 35
-                  versionCode 1
-                  versionName "1.0"
+                  versionCode 2
+                  versionName "1.1"
               }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
                   targetCompatibility JavaVersion.VERSION_17
               }
           }
-           dependencies {
+          dependencies {
               implementation platform('org.jetbrains.kotlin:kotlin-bom:1.8.22')
               implementation 'androidx.appcompat:appcompat:1.7.0'
-              implementation 'androidx.swiperefreshlayout:swiperefreshlayout:1.1.0'
           }
           EOF
 
@@ -117,9 +116,9 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
               <style name="Theme.SwingScanner" parent="Theme.AppCompat.NoActionBar">
-                  <item name="android:windowBackground">#0E1117</item>
-                  <item name="android:statusBarColor">#0E1117</item>
-                  <item name="android:navigationBarColor">#0E1117</item>
+                  <item name="android:windowBackground">#0B0F17</item>
+                  <item name="android:statusBarColor">#0B0F17</item>
+                  <item name="android:navigationBarColor">#0B0F17</item>
               </style>
           </resources>
           EOF
@@ -131,7 +130,7 @@ jobs:
               android:height="108dp"
               android:viewportWidth="108"
               android:viewportHeight="108">
-              <path android:fillColor="#0E1117" android:pathData="M0,0h108v108h-108z" />
+              <path android:fillColor="#0B0F17" android:pathData="M0,0h108v108h-108z" />
               <path android:strokeColor="#22C55E" android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M24,72 L44,52 L58,62 L84,32" />
               <path android:strokeColor="#22C55E" android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M68,32 L84,32 L84,48" />
           </vector>
@@ -143,46 +142,43 @@ jobs:
           import android.annotation.SuppressLint;
           import android.graphics.Color;
           import android.os.Bundle;
+          import android.view.ViewGroup;
+          import android.webkit.CookieManager;
           import android.webkit.WebChromeClient;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
           import androidx.appcompat.app.AppCompatActivity;
-          import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
 
           public class MainActivity extends AppCompatActivity {
-              private static final String APP_URL = "https://options-repo-5tepqmomughjuudng7k4fp.streamlit.app/";
+              private static final String APP_URL = "https://options-repo-5tepqmomughjuudng7k4fp.streamlit.app/?embed=true&embed_options=dark_theme";
               private WebView webView;
-              private SwipeRefreshLayout swipeRefresh;
 
               @SuppressLint("SetJavaScriptEnabled")
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
-                  swipeRefresh = new SwipeRefreshLayout(this);
-                  swipeRefresh.setBackgroundColor(Color.parseColor("#0E1117"));
 
                   webView = new WebView(this);
-                  webView.setBackgroundColor(Color.parseColor("#0E1117"));
+                  webView.setLayoutParams(new ViewGroup.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT,
+                      ViewGroup.LayoutParams.MATCH_PARENT
+                  ));
+                  webView.setBackgroundColor(Color.parseColor("#0B0F17"));
 
                   WebSettings s = webView.getSettings();
                   s.setJavaScriptEnabled(true);
                   s.setDomStorageEnabled(true);
                   s.setDatabaseEnabled(true);
-                  s.setLoadWithOverviewMode(true);
-                  s.setUseWideViewPort(true);
+
+                  CookieManager cm = CookieManager.getInstance();
+                  cm.setAcceptCookie(true);
+                  cm.setAcceptThirdPartyCookies(webView, true);
 
                   webView.setWebChromeClient(new WebChromeClient());
-                  webView.setWebViewClient(new WebViewClient() {
-                      @Override
-                      public void onPageFinished(WebView view, String url) {
-                          swipeRefresh.setRefreshing(false);
-                      }
-                  });
+                  webView.setWebViewClient(new WebViewClient());
 
-                  swipeRefresh.setOnRefreshListener(() -> webView.reload());
-                  swipeRefresh.addView(webView);
-                  setContentView(swipeRefresh);
+                  setContentView(webView);
                   webView.loadUrl(APP_URL);
               }
 
@@ -206,4 +202,4 @@ jobs:
         with:
           name: SwingScanner-NordN30-APK
           path: android_app/app/build/outputs/apk/debug/app-debug.apk
-        
+          
